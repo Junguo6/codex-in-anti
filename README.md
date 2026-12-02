@@ -4,6 +4,14 @@
 
 [![LINUX DO](https://img.shields.io/badge/Community-LINUX%20DO-black)](https://linux.do/)
 
+> 本仓库基于原作者仓库 [Silhouette-my/codex-in-anti](https://github.com/Silhouette-my/codex-in-anti) Fork 并进行了 Windows 深度兼容增强，感谢原作者 **@Silhouette-my** 的开源贡献。
+>
+> **本分支新增的 Windows 稳定性改进：**
+> - 自动将 npm `.cmd`/shim 解析为原生 `codex.exe`，并通过 `stdin` 传递长 Prompt 与中文字符，规避 `cmd.exe` 参数长度限制与转义问题
+> - MCP Server 启用 Windows UTF-8 stdio（`PYTHONUTF8=1`）及 `wait_codex_task` 并发线程分发，避免阻塞面板轮询与取消操作
+> - 使用 Win32 `OpenProcess` / `GetExitCodeProcess` 精确判断进程存活，并使用 `taskkill /F /T` 清理超时/取消的子进程树，同时增强状态文件锁冲突重试
+> - `isolated` 白名单模式下自动透传 `[windows]` 沙箱配置（如 `windows.sandbox = "elevated"`）与受信任项目配置
+
 让 **Antigravity** 作为编排者、Code Reviewer 与最终验收者，通过 **OpenAI Codex CLI** 安全、低开销地指挥 **GPT** 完成有界编码、调试与重构任务。
 
 ## 为什么做这个项目？
@@ -32,9 +40,9 @@
 支持 **macOS / Linux / Windows**：
 
 ```bash
-git clone https://github.com/Silhouette-my/codex-in-anti.git
+git clone https://github.com/Junguo6/codex-in-anti.git
 cd codex-in-anti
-python3 install.py
+python install.py
 ```
 
 macOS / Linux 也可以直接运行 `./install.sh`（内部调用 `install.py`）。默认会自动完成：
@@ -236,7 +244,8 @@ codex-in-anti/
 
 ## 社区与致谢
 
-本项目首发分享于 [LINUX DO](https://linux.do/) 社区，欢迎前去交流多模型协作与工作流优化经验。
+- 感谢原作者 **[@Silhouette-my](https://github.com/Silhouette-my)** 开源的 [codex-in-anti](https://github.com/Silhouette-my/codex-in-anti)。
+- 原项目首发分享于 [LINUX DO](https://linux.do/) 社区，欢迎前去交流多模型协作与工作流优化经验。
 
 ## 开源协议
 
