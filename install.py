@@ -108,8 +108,12 @@ def install_plugin(repo_root: Path, plugins_dir: Path) -> Path:
     mcp_cfg = json.loads((src_plugin / "mcp_config.json").read_text(encoding="utf-8"))
     if os.name == "nt":
         server_cfg = mcp_cfg.get("mcpServers", {}).get("codex_worker")
-        if isinstance(server_cfg, dict) and server_cfg.get("command") == "python3":
-            server_cfg["command"] = "python"
+        if isinstance(server_cfg, dict):
+            if server_cfg.get("command") == "python3":
+                server_cfg["command"] = "python"
+            env_cfg = server_cfg.setdefault("env", {})
+            if isinstance(env_cfg, dict):
+                env_cfg["PYTHONUTF8"] = "1"
     (target_plugin / "mcp_config.json").write_text(
         json.dumps(mcp_cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )

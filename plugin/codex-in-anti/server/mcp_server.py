@@ -11,6 +11,7 @@ Exposes:
 from __future__ import annotations
 
 import argparse
+import ctypes
 import importlib.util
 import json
 import os
@@ -20,6 +21,9 @@ import sys
 import threading
 import time
 import uuid
+
+if os.name == "nt":
+    import ctypes.wintypes
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -59,20 +63,37 @@ strip_shell_wrapper = codex_run.strip_shell_wrapper
 is_structured_handoff_text = codex_run.is_structured_handoff_text
 
 
+_WIN32_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_WIN32_STILL_ACTIVE = 259
+_WIN32_ERROR_ACCESS_DENIED = 5
+
+
 def _is_pid_alive(pid: int | None) -> bool:
     """Return True if a process ID appears to be alive on the host OS."""
     if not isinstance(pid, int) or pid <= 0:
         return False
     if os.name == "nt":
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        open_process = kernel32.OpenProcess
+        open_process.argtypes = [ctypes.wintypes.DWORD, ctypes.wintypes.BOOL, ctypes.wintypes.DWORD]
+        open_process.restype = ctypes.wintypes.HANDLE
+        get_exit_code = kernel32.GetExitCodeProcess
+        get_exit_code.argtypes = [ctypes.wintypes.HANDLE, ctypes.POINTER(ctypes.wintypes.DWORD)]
+        get_exit_code.restype = ctypes.wintypes.BOOL
+        close_handle = kernel32.CloseHandle
+        close_handle.argtypes = [ctypes.wintypes.HANDLE]
+        close_handle.restype = ctypes.wintypes.BOOL
+
+        handle = open_process(_WIN32_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            return ctypes.get_last_error() == _WIN32_ERROR_ACCESS_DENIED
         try:
-            os.kill(pid, 0)
-            return True
-        except PermissionError:
-            return True
-        except ProcessLookupError:
-            return False
-        except OSError:
-            return True
+            exit_code = ctypes.wintypes.DWORD()
+            if not get_exit_code(handle, ctypes.byref(exit_code)):
+                return False
+            return exit_code.value == _WIN32_STILL_ACTIVE
+        finally:
+            close_handle(handle)
     try:
         os.kill(pid, 0)
         return True
@@ -201,10 +222,9 @@ class RunManager:
         payload["events"] = state.events
         payload["seq"] = state.seq
         target = self._state_path(state.run_id)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = target.with_suffix(".json.tmp")
-        tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp_path, target)
+        codex_run.safe_atomic_write_text(
+            target, json.dumps(payload, ensure_ascii=False, indent=2)
+        )
 
     def _load_persisted_state(self, run_id: str) -> dict[str, Any] | None:
         path = self._state_path(run_id)
@@ -295,9 +315,9 @@ class RunManager:
             check_git=True,
         )
         if resume_sid_str:
-            cmd.extend(["resume", resume_sid_str, prompt])
+            cmd.extend(["resume", resume_sid_str, "-"])
         else:
-            cmd.append(prompt)
+            cmd.append("-")
 
         resolved_model = (
             model_str
@@ -329,7 +349,7 @@ class RunManager:
 
         thread = threading.Thread(
             target=self._execute_worker,
-            args=(state, cmd, log_file, output_file, timeout),
+            args=(state, cmd, log_file, output_file, timeout, prompt),
             daemon=True,
         )
         thread.start()
@@ -348,6 +368,7 @@ class RunManager:
         log_file: Path,
         output_file: Path,
         timeout: int,
+        prompt_stdin: str | None = None,
     ) -> None:
         env = codex_run.build_exec_env()
         timed_out = False
@@ -356,7 +377,7 @@ class RunManager:
         try:
             proc = subprocess.Popen(
                 cmd,
-                stdin=subprocess.DEVNULL,
+                stdin=subprocess.PIPE if prompt_stdin is not None else subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
@@ -365,6 +386,7 @@ class RunManager:
                 bufsize=1,
                 env=env,
             )
+            codex_run.start_stdin_feeder(proc, prompt_stdin)
         except Exception as exc:
             with state.lock:
                 state.status = "error"
@@ -383,10 +405,7 @@ class RunManager:
         def on_timeout() -> None:
             nonlocal timed_out
             timed_out = True
-            try:
-                proc.terminate()
-            except OSError:
-                pass
+            codex_run.terminate_process_tree(proc)
 
         timer: threading.Timer | None = None
         if timeout > 0:
@@ -420,7 +439,7 @@ class RunManager:
                 try:
                     proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
-                    proc.kill()
+                    codex_run.terminate_process_tree(proc, force=True)
                     proc.wait()
             else:
                 proc.wait()
@@ -647,10 +666,7 @@ class RunManager:
             if persisted.get("status") == "running":
                 pid = persisted.get("pid")
                 if isinstance(pid, int) and _is_pid_alive(pid):
-                    try:
-                        os.kill(pid, signal.SIGTERM)
-                    except OSError:
-                        pass
+                    codex_run.kill_pid_tree(pid)
                 persisted["status"] = "cancelled"
                 persisted["ok"] = False
                 persisted["error"] = "Cancelled by user."
@@ -660,11 +676,9 @@ class RunManager:
                     events.append({"kind": "error", "message": "Cancelled by user.", "seq": next_seq})
                     persisted["seq"] = next_seq
                 target = self._state_path(run_id)
-                tmp_path = target.with_suffix(".json.tmp")
-                tmp_path.write_text(
-                    json.dumps(persisted, ensure_ascii=False, indent=2), encoding="utf-8"
+                codex_run.safe_atomic_write_text(
+                    target, json.dumps(persisted, ensure_ascii=False, indent=2)
                 )
-                os.replace(tmp_path, target)
             persisted.pop("events", None)
             persisted.pop("seq", None)
             return persisted
@@ -678,10 +692,7 @@ class RunManager:
             self._append_event(state, {"kind": "error", "message": "Cancelled by user."})
             self._persist_state(state)
 
-        try:
-            proc.terminate()
-        except OSError:
-            pass
+        codex_run.terminate_process_tree(proc)
         return state.to_summary_dict()
 
 
@@ -994,6 +1005,7 @@ class McpServer:
 
 
 def main() -> int:
+    codex_run.configure_windows_stdio()
     parser = argparse.ArgumentParser(description="Codex Worker MCP App Server")
     parser.add_argument(
         "--data-dir",
@@ -1005,6 +1017,22 @@ def main() -> int:
     server = McpServer(manager)
 
     write_lock = threading.Lock()
+
+    def send_response(resp: dict[str, Any] | None) -> None:
+        if resp is None:
+            return
+        with write_lock:
+            sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+
+    def handle_async(request: dict[str, Any]) -> None:
+        try:
+            resp = server.handle_request(request)
+        except Exception as exc:  # pragma: no cover - defensive fallback
+            req_id = request.get("id")
+            resp = McpServer._error(req_id, -32603, str(exc)) if req_id is not None else None
+        send_response(resp)
+
     for raw_line in sys.stdin:
         line = raw_line.strip()
         if not line:
@@ -1012,17 +1040,25 @@ def main() -> int:
         try:
             req = json.loads(line)
         except json.JSONDecodeError as exc:
-            err = McpServer._error(None, -32700, f"Parse error: {exc}")
-            with write_lock:
-                sys.stdout.write(json.dumps(err, ensure_ascii=False) + "\n")
-                sys.stdout.flush()
+            send_response(McpServer._error(None, -32700, f"Parse error: {exc}"))
             continue
 
-        resp = server.handle_request(req)
-        if resp is not None:
-            with write_lock:
-                sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
-                sys.stdout.flush()
+        if not isinstance(req, dict):
+            send_response(McpServer._error(None, -32600, "Invalid Request"))
+            continue
+
+        method = req.get("method")
+        params = req.get("params") or {}
+        is_blocking_wait = (
+            method == "tools/call"
+            and isinstance(params, dict)
+            and params.get("name") == "wait_codex_task"
+        )
+        if is_blocking_wait:
+            thread = threading.Thread(target=handle_async, args=(req,), daemon=True)
+            thread.start()
+        else:
+            send_response(server.handle_request(req))
 
     return 0
 

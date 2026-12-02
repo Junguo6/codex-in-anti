@@ -17,9 +17,11 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import platform
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -69,6 +71,48 @@ def get_codex_home() -> Path:
     return Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")).expanduser()
 
 
+def _resolve_windows_native_codex(candidate: Path) -> str | None:
+    """Resolve npm `.cmd`/shim candidates on Windows directly to native `codex.exe`."""
+    if candidate.suffix.lower() == ".exe" and candidate.is_file():
+        return str(candidate)
+
+    machine = platform.machine().lower()
+    if machine in ("arm64", "aarch64"):
+        pkg_arch, triple = "win32-arm64", "aarch64-pc-windows-msvc"
+    elif machine in ("amd64", "x86_64", "x64"):
+        pkg_arch, triple = "win32-x64", "x86_64-pc-windows-msvc"
+    else:
+        return None
+
+    roots: list[Path] = []
+    for base in (candidate.parent, candidate.resolve().parent, candidate.resolve().parent.parent):
+        if base not in roots:
+            roots.append(base)
+
+    rel_candidates = (
+        Path("node_modules") / "@openai" / f"codex-{pkg_arch}" / "vendor" / triple / "bin" / "codex.exe",
+        Path("node_modules")
+        / "@openai"
+        / "codex"
+        / "node_modules"
+        / "@openai"
+        / f"codex-{pkg_arch}"
+        / "vendor"
+        / triple
+        / "bin"
+        / "codex.exe",
+        Path("node_modules") / "@openai" / "codex" / "vendor" / triple / "bin" / "codex.exe",
+        Path(f"codex-{pkg_arch}") / "vendor" / triple / "bin" / "codex.exe",
+        Path("vendor") / triple / "bin" / "codex.exe",
+    )
+    for root in roots:
+        for rel in rel_candidates:
+            exe_path = root / rel
+            if exe_path.is_file():
+                return str(exe_path)
+    return None
+
+
 def find_codex_bin() -> str:
     """Locate the `codex` CLI binary across macOS, Linux, and Windows."""
     env_bin = os.environ.get("CODEX_BIN")
@@ -76,7 +120,7 @@ def find_codex_bin() -> str:
         return env_bin
 
     candidates: list[str] = []
-    for name in ("codex", "codex.cmd", "codex.exe") if os.name == "nt" else ("codex",):
+    for name in ("codex.exe", "codex.cmd", "codex") if os.name == "nt" else ("codex",):
         found = shutil.which(name)
         if found:
             candidates.append(found)
@@ -88,6 +132,12 @@ def find_codex_bin() -> str:
             candidates.append(str(Path(appdata) / "npm" / "codex.cmd"))
         if localappdata:
             candidates.append(str(Path(localappdata) / "Programs" / "codex" / "codex.exe"))
+
+        for candidate in candidates:
+            if candidate and Path(candidate).is_file():
+                native = _resolve_windows_native_codex(Path(candidate))
+                if native:
+                    return native
     else:
         candidates.extend(
             [
@@ -104,6 +154,117 @@ def find_codex_bin() -> str:
     raise FileNotFoundError(
         "codex CLI not found. Checked CODEX_BIN, PATH, and standard OS install locations."
     )
+
+
+def configure_windows_stdio() -> None:
+    """Configure UTF-8 stdio streams on Windows to preserve CJK text and JSON payloads."""
+    if os.name != "nt":
+        return
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except OSError:
+                pass
+
+
+def safe_atomic_write_text(
+    path: Path, text: str, *, retries: int = 5, retry_delay: float = 0.02
+) -> None:
+    """Write text atomically with retry/fallback when Windows readers temporarily lock target."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp_path.write_text(text, encoding="utf-8")
+    try:
+        for attempt in range(retries):
+            try:
+                os.replace(tmp_path, path)
+                return
+            except PermissionError:
+                if os.name != "nt" or attempt >= retries - 1:
+                    break
+                time.sleep(retry_delay * (attempt + 1))
+            except OSError:
+                if os.name != "nt" or attempt >= retries - 1:
+                    raise
+                time.sleep(retry_delay * (attempt + 1))
+        if os.name == "nt":
+            path.write_text(text, encoding="utf-8")
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def kill_pid_tree(pid: int, *, force: bool = False) -> None:
+    """Terminate a PID and its descendant process tree across Windows and POSIX."""
+    if not isinstance(pid, int) or pid <= 0:
+        return
+    if os.name == "nt":
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                creationflags=creationflags,
+            )
+            return
+        except OSError:
+            pass
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+        return
+    try:
+        os.kill(pid, signal.SIGKILL if force else signal.SIGTERM)
+    except OSError:
+        pass
+
+
+def terminate_process_tree(proc: subprocess.Popen[Any], *, force: bool = False) -> None:
+    """Terminate an active subprocess and its descendants safely."""
+    if proc.poll() is not None:
+        return
+    if os.name == "nt":
+        kill_pid_tree(proc.pid, force=True)
+    try:
+        if proc.poll() is None:
+            if force:
+                proc.kill()
+            else:
+                proc.terminate()
+    except OSError:
+        pass
+
+
+def start_stdin_feeder(
+    proc: subprocess.Popen[Any], prompt_stdin: str | None
+) -> threading.Thread | None:
+    """Stream prompt text to subprocess stdin on a daemon thread and close EOF cleanly."""
+    if prompt_stdin is None or proc.stdin is None:
+        return None
+
+    def _feed(pipe: Any, payload: str) -> None:
+        try:
+            pipe.write(payload)
+            pipe.flush()
+        except OSError:
+            pass
+        finally:
+            try:
+                pipe.close()
+            except OSError:
+                pass
+
+    thread = threading.Thread(target=_feed, args=(proc.stdin, prompt_stdin), daemon=True)
+    thread.start()
+    return thread
 
 
 def build_exec_env() -> dict[str, str]:
@@ -245,11 +406,36 @@ def to_toml_literal(value: Any) -> str:
     raise TypeError(f"Unsupported TOML scalar type: {type(value).__name__}")
 
 
+def _is_project_trusted(base_cfg: dict[str, Any], cwd: Path) -> bool:
+    """Return True if `cwd` or any ancestor directory is marked trusted in `config.toml`."""
+    projects = base_cfg.get("projects")
+    if not isinstance(projects, dict):
+        return False
+    try:
+        resolved_cwd = os.path.normcase(str(cwd.resolve()))
+    except OSError:
+        resolved_cwd = os.path.normcase(str(cwd))
+    cwd_path = Path(resolved_cwd)
+    for raw_proj, entry in projects.items():
+        if not isinstance(entry, dict) or entry.get("trust_level") != "trusted":
+            continue
+        cleaned = raw_proj[4:] if raw_proj.startswith("\\\\?\\") else raw_proj
+        try:
+            proj_norm = os.path.normcase(str(Path(cleaned).resolve()))
+        except OSError:
+            proj_norm = os.path.normcase(cleaned)
+        proj_path = Path(proj_norm)
+        if cwd_path == proj_path or proj_path in cwd_path.parents:
+            return True
+    return False
+
+
 def collect_isolated_overrides(
     codex_home: Path,
     *,
     cli_model: str | None = None,
     cli_effort: str | None = None,
+    cwd: Path | None = None,
 ) -> tuple[list[tuple[str, Any]], dict[str, Any]]:
     """Build whitelisted `(dotted_key, scalar_value)` overrides for `--ignore-user-config`."""
     base_cfg, base_err = load_toml_file(codex_home / "config.toml")
@@ -330,11 +516,30 @@ def collect_isolated_overrides(
                     if e_key not in env_policy_keys:
                         env_policy_keys.append(e_key)
 
+    # 6. Windows sandbox settings (e.g., `windows.sandbox = "elevated"`)
+    if os.name == "nt":
+        for cfg in (base_cfg, worker_cfg):
+            win_cfg = cfg.get("windows")
+            if not isinstance(win_cfg, dict):
+                continue
+            for w_key, w_val in win_cfg.items():
+                if isinstance(w_val, (str, bool, int, float)):
+                    overrides[f"windows.{to_toml_key(w_key)}"] = w_val
+
+    # 7. Preserve project trust for trusted workspaces / parent directories
+    if cwd is not None and _is_project_trusted(base_cfg, cwd):
+        try:
+            cwd_str = str(cwd.resolve())
+        except OSError:
+            cwd_str = str(cwd)
+        overrides[f"projects.{to_toml_key(cwd_str)}.trust_level"] = "trusted"
+
     meta = {
         "model": overrides.get("model"),
         "model_provider": active_provider,
         "provider_keys": provider_keys,
         "env_set_keys": env_policy_keys,
+        "windows_sandbox": overrides.get("windows.sandbox"),
         "whitelisted_keys": list(overrides.keys()),
     }
     return list(overrides.items()), meta
@@ -445,7 +650,6 @@ class PanelStateSyncer:
 
     def write(self) -> None:
         try:
-            self.state_path.parent.mkdir(parents=True, exist_ok=True)
             if self.state["duration_sec"] is None:
                 self.state["elapsed_sec"] = round(max(0.0, time.time() - self.started_at), 2)
             payload = {
@@ -453,9 +657,9 @@ class PanelStateSyncer:
                 "events": self.events,
                 "seq": self.seq,
             }
-            tmp_path = self.state_path.with_suffix(".json.tmp")
-            tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-            os.replace(tmp_path, self.state_path)
+            safe_atomic_write_text(
+                self.state_path, json.dumps(payload, ensure_ascii=False, indent=2)
+            )
         except OSError:
             pass
 
@@ -530,6 +734,7 @@ def append_codex_flags(
             codex_home,
             cli_model=args.model,
             cli_effort=args.effort,
+            cwd=cwd,
         )
         for key, val in overrides:
             cmd.extend(["-c", f"{key}={to_toml_literal(val)}"])
@@ -574,6 +779,7 @@ def run_codex(
     quiet: bool,
     fallback_model: str | None = None,
     panel_meta: dict[str, Any] | None = None,
+    prompt_stdin: str | None = None,
 ) -> dict[str, object]:
     """Execute Codex CLI via Popen, stream milestones to stderr, and capture structured telemetry."""
     env = build_exec_env()
@@ -595,6 +801,7 @@ def run_codex(
 
     proc = subprocess.Popen(
         cmd,
+        stdin=subprocess.PIPE if prompt_stdin is not None else subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -603,6 +810,7 @@ def run_codex(
         bufsize=1,
         env=env,
     )
+    start_stdin_feeder(proc, prompt_stdin)
     if syncer is not None:
         syncer.state["pid"] = proc.pid
         syncer.write()
@@ -611,10 +819,7 @@ def run_codex(
         nonlocal timed_out
         timed_out = True
         emit_progress(quiet, f"timeout after {timeout}s; terminating process")
-        try:
-            proc.terminate()
-        except OSError:
-            pass
+        terminate_process_tree(proc)
 
     timer: threading.Timer | None = None
     if timeout and timeout > 0:
@@ -763,7 +968,7 @@ def run_codex(
             try:
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
-                proc.kill()
+                terminate_process_tree(proc, force=True)
                 proc.wait()
         else:
             proc.wait()
@@ -1037,6 +1242,7 @@ def add_shared_options(parser: argparse.ArgumentParser, default_mode: str = "wri
 
 
 def main() -> int:
+    configure_windows_stdio()
     parser = argparse.ArgumentParser(description="Orchestrate OpenAI Codex CLI cleanly.")
     subparsers = parser.add_subparsers(dest="subcommand", required=True)
 
@@ -1112,6 +1318,7 @@ def main() -> int:
     sandbox = "read-only" if args.mode == "read-only" else "workspace-write"
     has_prompt = False
     prompt_text = ""
+    prompt_stdin: str | None = None
     isolated_meta: dict[str, Any] = {}
 
     if args.subcommand == "exec":
@@ -1131,7 +1338,8 @@ def main() -> int:
             allow_json=True,
             check_git=True,
         )
-        cmd.append(prompt_text)
+        cmd.append("-")
+        prompt_stdin = prompt_text
         has_prompt = True
     elif args.subcommand == "resume":
         prompt_text = read_prompt(args.prompt, args.prompt_file)
@@ -1157,7 +1365,8 @@ def main() -> int:
             cmd.append(args.session_id)
         else:
             raise ValueError("Provide a session_id or pass --last.")
-        cmd.append(prompt_text)
+        cmd.append("-")
+        prompt_stdin = prompt_text
         has_prompt = True
     elif args.subcommand == "review":
         isolated_meta = append_codex_flags(
@@ -1217,6 +1426,7 @@ def main() -> int:
         quiet=args.quiet,
         fallback_model=fallback_model,
         panel_meta=panel_meta,
+        prompt_stdin=prompt_stdin,
     )
     summary["config_mode"] = effective_config_mode
     if worktree_info is not None:
